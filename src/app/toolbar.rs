@@ -95,6 +95,7 @@ fn more_menu(app: &App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
     menu::separator(ui);
     row(ui, "Undo", Some(Icon::Undo), cmd_key!("Z"), Action::Undo, false);
     row(ui, "Redo", Some(Icon::Redo), cmd_key!("Shift+Z"), Action::Redo, false);
+    row(ui, "Copy", None, cmd_key!("C"), Action::Copy, false);
     menu::separator(ui);
     row(ui, "Rotate Left", Some(Icon::RotateLeft), cmd_key!("L"), Action::RotateLeft, false);
     row(ui, "Rotate Right", Some(Icon::RotateRight), cmd_key!("R"), Action::RotateRight, false);

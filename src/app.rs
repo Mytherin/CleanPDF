@@ -8,6 +8,7 @@ use eframe::egui::{self, Key, Modifiers};
 
 use crate::document::Document;
 use crate::render::Renderer;
+use crate::text::TextCache;
 use crate::theme::{self, Palette};
 
 mod pages;
@@ -46,6 +47,51 @@ pub enum Action {
     ActualSize,
     FitWidth,
     ToggleSidebar,
+    /// Copies the selected text.
+    Copy,
+}
+
+/// Text selected on the pages: from `anchor` (where the drag began) to
+/// `focus`, each a page and a place between its characters.
+pub struct TextSelection {
+    /// The document and its pages when it was made: it's let go when they
+    /// change.
+    doc: u64,
+    pages: Vec<crate::document::PageRef>,
+    anchor: (usize, usize),
+    focus: (usize, usize),
+}
+
+impl TextSelection {
+    fn new(doc: u64, pages: Vec<crate::document::PageRef>, anchor: (usize, usize), focus: (usize, usize)) -> TextSelection {
+        TextSelection { doc, pages, anchor, focus }
+    }
+
+    /// Whether it's on page `i`, wholly or in part.
+    fn touches(&self, i: usize) -> bool {
+        let (a, b) = self.range();
+        (a.0..=b.0).contains(&i)
+    }
+
+    /// Its start and end, in order.
+    fn range(&self) -> ((usize, usize), (usize, usize)) {
+        (self.anchor.min(self.focus), self.anchor.max(self.focus))
+    }
+
+    /// The characters selected on page `i`, which has `len`.
+    pub fn on_page(&self, i: usize, len: usize) -> Option<(usize, usize)> {
+        let (a, b) = self.range();
+        if i < a.0 || i > b.0 {
+            return None;
+        }
+        let from = if i == a.0 { a.1 } else { 0 };
+        let to = if i == b.0 { b.1 } else { len };
+        (from < to).then_some((from, to))
+    }
+
+    fn is_empty(&self) -> bool {
+        self.anchor == self.focus
+    }
 }
 
 enum Dialog {
@@ -96,6 +142,11 @@ pub struct App {
     close_now: bool,
     title: String,
     dark: Option<bool>,
+    /// The pages' text, read as it's needed.
+    text: TextCache,
+    text_selection: Option<TextSelection>,
+    /// Text is being selected by dragging.
+    selecting_text: bool,
 }
 
 impl App {
@@ -132,6 +183,9 @@ impl App {
             close_now: false,
             title: String::new(),
             dark: None,
+            text: TextCache::default(),
+            text_selection: None,
+            selecting_text: false,
         }
     }
 
@@ -168,6 +222,12 @@ impl App {
             Action::ActualSize => self.set_zoom(Zoom::Scale(1.0)),
             Action::FitWidth => self.set_zoom(Zoom::FitWidth),
             Action::ToggleSidebar => self.sidebar = !self.sidebar,
+            Action::Copy => {
+                let text = self.selected_text();
+                if !text.is_empty() {
+                    ctx.copy_text(text);
+                }
+            }
         }
     }
 
@@ -179,6 +239,7 @@ impl App {
             Action::Undo => doc.can_undo(),
             Action::Redo => doc.can_redo(),
             Action::Delete => self.targets().len() < doc.len(),
+            Action::Copy => self.text_selection().is_some_and(|s| !s.is_empty()),
             _ => true,
         }
     }
@@ -327,6 +388,32 @@ impl App {
         }
     }
 
+    /// The text selection, if it's still of the document's pages as they
+    /// are.
+    fn text_selection(&self) -> Option<&TextSelection> {
+        let doc = self.doc.as_ref()?;
+        self.text_selection.as_ref().filter(|s| s.doc == doc.id && s.pages == doc.pages)
+    }
+
+    /// The selected text, pages apart on lines of their own.
+    fn selected_text(&mut self) -> String {
+        if self.text_selection().is_none() {
+            return String::new();
+        }
+        let (Some(doc), Some(sel)) = (&self.doc, &self.text_selection) else { return String::new() };
+        let ((first, _), (last, _)) = sel.range();
+        let mut out = String::new();
+        for i in first..=last.min(doc.len() - 1) {
+            let page = self.text.page(doc.id, &doc.bytes, doc.pages[i].source);
+            let Some((from, to)) = sel.on_page(i, page.chars.len()) else { continue };
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(&page.text(from, to));
+        }
+        out
+    }
+
     fn select_only(&mut self, i: usize) {
         self.selection = BTreeSet::from([i]);
         self.anchor = Some(i);
@@ -383,6 +470,13 @@ impl App {
             (cmd, Key::Num9, FitWidth),
         ];
         let hit: Vec<Action> = ctx.input_mut(|i| keys.iter().filter(|(m, k, _)| consume_exact(i, *m, *k)).map(|(_, _, a)| *a).collect());
+        // (Ctrl+C comes as a Copy event, not a key.)
+        let copy = ctx.input_mut(|i| {
+            let n = i.events.len();
+            i.events.retain(|e| !matches!(e, egui::Event::Copy));
+            i.events.len() < n
+        });
+        let hit: Vec<Action> = if copy { hit.into_iter().chain([Copy]).collect() } else { hit };
         for a in hit {
             if self.can(a) {
                 self.run(ctx, a);
@@ -550,4 +644,33 @@ fn consume_exact(i: &mut egui::InputState, modifiers: Modifiers, key: Key) -> bo
         !hit
     });
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One frame of the app, given these events; what it copied.
+    fn frame(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) -> String {
+        let input = egui::RawInput { events, screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 800.0))), ..Default::default() };
+        let out = ctx.run(input, |ctx| app.shortcuts(ctx));
+        out.platform_output.copied_text
+    }
+
+    #[test]
+    fn copies_the_selected_text() {
+        let ctx = egui::Context::default();
+        let mut app = App::with_renderer(Renderer::new(&ctx));
+        let bytes = crate::text::tests::text_pdf(&["Hello world", "Second line"]);
+        let doc = Document::from_bytes("t.pdf".into(), bytes).unwrap();
+        app.renderer.set_document(doc.id, doc.bytes.clone());
+        app.text_selection = Some(TextSelection::new(doc.id, doc.pages.clone(), (0, 6), (0, 18)));
+        app.doc = Some(doc);
+
+        // Ctrl+C comes as egui's Copy event.
+        assert_eq!(frame(&mut app, &ctx, vec![egui::Event::Copy]), "world\nSecond");
+        // As does the menu's Copy.
+        assert!(app.can(Action::Copy));
+        app.run(&ctx, Action::Copy);
+    }
 }

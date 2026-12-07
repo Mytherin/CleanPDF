@@ -23,6 +23,7 @@ mod fonts;
 mod icons;
 mod menu;
 mod render;
+mod text;
 mod theme;
 
 fn main() -> eframe::Result {
